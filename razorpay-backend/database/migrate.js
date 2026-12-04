@@ -25,7 +25,7 @@ async function migrate() {
   await conn.query(`CREATE DATABASE IF NOT EXISTS \`${name}\``);
   await conn.changeUser({ database: name });
 
-  await conn.query(`
+   await conn.query(`
     CREATE TABLE IF NOT EXISTS payments (
       id INT AUTO_INCREMENT PRIMARY KEY,
       razorpay_order_id VARCHAR(64) NOT NULL UNIQUE,
@@ -40,6 +40,25 @@ async function migrate() {
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     )
   `);
+
+  // Add columns that older databases may be missing. Safe to run again.
+  async function addColumnIfMissing(table, column, definition) {
+    const [rows] = await conn.query(
+      `SELECT COUNT(*) AS n FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+      [name, table, column]
+    );
+    if (rows[0].n === 0) {
+      await conn.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+      console.log(`Added ${table}.${column}`);
+    }
+  }
+
+  await addColumnIfMissing('payments', 'currency', "VARCHAR(10) NOT NULL DEFAULT 'INR'");
+  await addColumnIfMissing('payments', 'title', 'VARCHAR(255) NULL');
+  await addColumnIfMissing('payments', 'customer_email', 'VARCHAR(255) NULL');
+  await addColumnIfMissing('payments', 'updated_at',
+    'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP');
 
   console.log('Migration done');
   await conn.end();
