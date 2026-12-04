@@ -3,6 +3,7 @@ const express = require('express');
 const crypto = require('crypto');
 const Razorpay = require('razorpay');
 const model = require('./database/model');
+const PRODUCTS = require('./products');
 
 const router = express.Router();
 
@@ -36,56 +37,80 @@ function requireAdmin(req, res, next) {
   if (!ok) return res.status(401).json({ error: 'Unauthorized' });
   next();
 }
-//creatre order (amount is in rupees from the frontend)
+// Creates a Razorpay order and saves the payment record using the server-side product price for the given productId.
 router.post('/create-order', async (req, res) => {
-    try{
-        const{amount, currency = 'INR', title,email} =req.body;
-        if(!amount || amount <= 0){
-            return res.status(400).json({error: 'Invalid amount'});
-        }
-        const paise = Math.round(Number(amount)* 100);
-        const order = await razorpay.orders.create({
-            amount: paise,
-            currency,
-            receipt: `rcpt_${Date.now()}`,
-        
-        });
-        await model.createPayment({ orderId:order.id, amount:paise, currency, title,email});
-        res.json({
-            orderId: order.id,
-             amount: paise, 
-             currency,
-             keyId: process.env.RAZORPAY_KEY_ID,
-            });
-        } catch (e){
-            res.status(500).json({error: e.message});
-        }
+  try {
+    const { productId, email } = req.body;
+    const product = PRODUCTS[productId];
+    if (!product) return res.status(400).json({ error: 'Unknown product' });
+
+    const paise = product.amount * 100;
+    const currency = 'INR';
+    const order = await razorpay.orders.create({
+      amount: paise,
+      currency,
+      receipt: `rcpt_${Date.now()}`,
     });
-// verify signature after payment
+
+    await model.createPayment({
+      orderId: order.id, amount: paise, currency,
+      title: product.title, email,
+    });
+
+    res.json({ orderId: order.id, amount: paise, currency, keyId: process.env.RAZORPAY_KEY_ID });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Could not create order' });
+  }
+});
+// Verifies the Razorpay payment signature, order/payment status and saved amount, and marks the order paid once.
 router.post('/verify', async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
+    // 1. Signature must match
     const expected = crypto
       .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest('hex');
-
     if (expected !== razorpay_signature) {
       await model.markFailed(razorpay_order_id);
       return res.status(400).json({ success: false, error: 'Signature mismatch' });
     }
 
-    // Ask Razorpay directly that this order was paid
+    // 2. The order must be one we created
+    const saved = await model.getPaymentByOrder(razorpay_order_id);
+    if (!saved) return res.status(404).json({ success: false, error: 'Unknown order' });
+
+    // 3. Razorpay must say the order is paid, for the amount we saved
     const order = await razorpay.orders.fetch(razorpay_order_id);
     if (order.status !== 'paid') {
       return res.status(400).json({ success: false, error: 'Order not paid' });
     }
+    if (Number(order.amount) !== Number(saved.amount) || order.currency !== saved.currency) {
+      await model.markFailed(razorpay_order_id);
+      return res.status(400).json({ success: false, error: 'Amount mismatch' });
+    }
 
-    await model.markPaid(razorpay_order_id, razorpay_payment_id, razorpay_signature);
+    // 4. The payment itself must match the order and be captured
+    const payment = await razorpay.payments.fetch(razorpay_payment_id);
+    if (
+      payment.order_id !== razorpay_order_id ||
+      Number(payment.amount) !== Number(saved.amount) ||
+      payment.status !== 'captured'
+    ) {
+      await model.markFailed(razorpay_order_id);
+      return res.status(400).json({ success: false, error: 'Payment check failed' });
+    }
+
+    // 5. Mark paid only once
+    if (saved.status !== 'paid') {
+      await model.markPaid(razorpay_order_id, razorpay_payment_id, razorpay_signature);
+    }
     res.json({ success: true });
   } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
+    console.error(e);
+    res.status(500).json({ success: false, error: 'Verification failed' });
   }
 });
 //Payemnt history
