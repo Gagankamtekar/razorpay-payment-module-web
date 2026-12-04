@@ -27,6 +27,7 @@ const styles = {
 
 export function RazorpayPaymentCard({
   apiBase = '/api/payments',
+  productId,
   keyId,
   title = 'Payment',
   desc = '',
@@ -51,7 +52,7 @@ export function RazorpayPaymentCard({
       const res = await fetch(`${apiBase}/create-order`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ amount: price, currency, title, email }),
+        body: JSON.stringify({ productId, email }),
       });
       const order = await res.json();
       if (!res.ok) throw new Error(order.error || 'Could not create order');
