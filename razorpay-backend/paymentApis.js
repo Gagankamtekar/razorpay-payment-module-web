@@ -7,12 +7,22 @@ const PRODUCTS = require('./products');
 
 const router = express.Router();
 
-// CORS: lets web apps on other ports (for example localhost:3000) call these APIs.
-// Set CORS_ORIGIN in .env to your app's address in production (for example https://myshop.com).
+// CORS: only the origins listed in CORS_ORIGIN(comma-separated) may call these APIs a browser.
+// Example: CORS_ORIGIN=http://shop.example.com,http://localhost:3000
+// If CORS_ORIGIN is not set, no browser origin is allowed ,Server-to-server call(curl, backend) are not affected.
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+.split(',')
+.map((s) => s.trim())
+.filter(Boolean);
+
 router.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', process.env.CORS_ORIGIN || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  const origin = req.get('origin');
+  if(origin && allowedOrigins.includes(origin)){
+    res.setHeader ('Access-Control-Allow-Origin', origin);
+  }
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-admin-key');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
