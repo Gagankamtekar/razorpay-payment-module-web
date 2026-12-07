@@ -65,6 +65,23 @@ async function getPaymentByOrder(orderId) {
   return rows[0] || null;
 }
 
+// Step 7: admin login lookup. Returns null if the username does not exist.
+async function getAdminByUsername(username) {
+  const [rows] = await getPool().execute(
+    'SELECT id, username, password_hash FROM admins WHERE username = ?',
+    [username]
+  );
+  return rows[0] || null;
+}
+
+// Step 7: records an admin action (for example a refund) in the audit table.
+async function insertAudit(adminId, action, paymentId) {
+  await getPool().execute(
+    'INSERT INTO admin_audit (admin_id, action, payment_id) VALUES (?, ?, ?)',
+    [adminId, action, paymentId || null]
+  );
+}
+
 module.exports = {
   createPayment,
   markPaid,
@@ -72,4 +89,6 @@ module.exports = {
   markRefunded,
   listPayments,
   getPaymentByOrder,
+  getAdminByUsername,
+  insertAudit,
 };
