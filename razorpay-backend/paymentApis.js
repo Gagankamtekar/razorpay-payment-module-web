@@ -2,51 +2,61 @@ require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const express = require('express');
 const crypto = require('crypto');
 const Razorpay = require('razorpay');
+const bcrypt = require('bcryptjs');
+const rateLimit = require('express-rate-limit');
 const model = require('./database/model');
 const PRODUCTS = require('./products');
 
 const router = express.Router();
 
-// CORS: only the origins listed in CORS_ORIGIN(comma-separated) may call these APIs a browser.
+// Used when the username does not exist, so the response time does not reveal which usernames are valid.
+const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,         // 15 minutes
+  limit: 5,                         // 5 login attempts per IP
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts. Try again later.' },
+});
+
+// CORS: only the origins listed in CORS_ORIGIN (comma-separated) may call these APIs from a browser.
 // Example: CORS_ORIGIN=http://shop.example.com,http://localhost:3000
-// If CORS_ORIGIN is not set, no browser origin is allowed ,Server-to-server call(curl, backend) are not affected.
+// If CORS_ORIGIN is not set, no browser origin is allowed. Server-to-server calls (curl, backend) are not affected.
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
-.split(',')
-.map((s) => s.trim())
-.filter(Boolean);
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 router.use((req, res, next) => {
   const origin = req.get('origin');
-  if(origin && allowedOrigins.includes(origin)){
-    res.setHeader ('Access-Control-Allow-Origin', origin);
+  if (origin && allowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
   }
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-admin-key');
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
 
 const razorpay = new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET,
+  key_id: process.env.RAZORPAY_KEY_ID,
+  key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
 
 /**
  * Middleware to secure admin-only API routes (e.g., payment history, refunds).
- * It verifies that the incoming request provides a valid admin API key in the headers.
+ * It allows the request only if the browser sent a valid admin session cookie from a successful login.
  */
-
 function requireAdmin(req, res, next) {
-  const key = req.get('x-admin-key') || '';
-  const expected = process.env.ADMIN_API_KEY || '';
-  const ok =
-    expected.length > 0 &&
-    key.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(key), Buffer.from(expected));
-  if (!ok) return res.status(401).json({ error: 'Unauthorized' });
+  if (!req.session || !req.session.adminId) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
   next();
 }
+
 // Creates a Razorpay order and saves the payment record using the server-side product price for the given productId.
 router.post('/create-order', async (req, res) => {
   try {
@@ -73,6 +83,7 @@ router.post('/create-order', async (req, res) => {
     res.status(500).json({ error: 'Could not create order' });
   }
 });
+
 // Verifies the Razorpay payment signature, order/payment status and saved amount, and marks the order paid once.
 router.post('/verify', async (req, res) => {
   try {
@@ -123,25 +134,55 @@ router.post('/verify', async (req, res) => {
     res.status(500).json({ success: false, error: 'Verification failed' });
   }
 });
-//Payemnt history
-router.get   ('/history',requireAdmin, async(req,res)=>{
-    try{
-        const rows = await model.listPayments(req.query.limit,req.query.offset);
-        res.json(rows);
-    } catch (e){
-        res.status(500).json({error: e.message});
-    }
+
+// Admin login. Checks the username and password, then starts an admin session.
+router.post('/admin/login', loginLimiter, async (req, res) => {
+  const { username, password } = req.body || {};
+  if (typeof username !== 'string' || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Invalid input' });
+  }
+
+  const admin = await model.getAdminByUsername(username);
+  const ok = await bcrypt.compare(password, admin ? admin.password_hash : DUMMY_HASH);
+  if (!admin || !ok) {
+    return res.status(401).json({ error: 'Invalid username or password' });
+  }
+
+  // A new session ID after login prevents session fixation.
+  req.session.regenerate((err) => {
+    if (err) return res.status(500).json({ error: 'Login failed' });
+    req.session.adminId = admin.id;
+    req.session.adminUser = admin.username;
+    res.json({ ok: true, admin: admin.username });
+  });
 });
 
-//Refund (amount optional ,in paise; full refund if omitted)
-router.post('/refund', requireAdmin,async (req,res) =>{
-    try{
-        const { paymentId, amount } = req.body;
-        const refund =await razorpay.payments.refund(paymentId, amount ? {amount} :{});
-        await model.markRefunded(paymentId);
-        res.json({success:true, refund});
-    } catch (e){
-        res.status(500).json({error: e.message});
-    }
+// Admin logout. Ends the session.
+router.post('/admin/logout', (req, res) => {
+  req.session.destroy(() => res.json({ ok: true }));
 });
- module.exports = router;
+
+// Payment history (admin only)
+router.get('/history', requireAdmin, async (req, res) => {
+  try {
+    const rows = await model.listPayments(req.query.limit, req.query.offset);
+    res.json(rows);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Refund (admin only). Amount is optional, in paise; full refund if omitted.
+router.post('/refund', requireAdmin, async (req, res) => {
+  try {
+    const { paymentId, amount } = req.body;
+    const refund = await razorpay.payments.refund(paymentId, amount ? { amount } : {});
+    await model.markRefunded(paymentId);
+    await model.insertAudit(req.session.adminId, 'refund', paymentId);
+    res.json({ success: true, refund });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+module.exports = router;
