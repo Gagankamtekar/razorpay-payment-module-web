@@ -61,10 +61,12 @@ function requireAdmin(req, res, next) {
 router.post('/create-order', async (req, res) => {
   try {
     const { productId, email } = req.body;
-    const product = PRODUCTS[productId];
-    if (!product) return res.status(400).json({ error: 'Unknown product' });
+    const product = PRODUCTS.find((item) => item.productId === productId);
+    if (!product) {
+      return res.status(400).json({ error: 'Unknown product' });
+    }
 
-    const paise = product.amount * 100;
+    const paise = product.price * 100;
     const currency = 'INR';
     const order = await razorpay.orders.create({
       amount: paise,
