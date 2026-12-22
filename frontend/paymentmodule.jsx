@@ -46,6 +46,11 @@ export function RazorpayPaymentCard({
   async function handlePay() {
     setLoading(true);
     setMessage('');
+    if (!productId) {
+    setLoading(false);
+    setMessage('Missing productId');
+    return;
+  }
     try {
       await loadRazorpayScript();
 
